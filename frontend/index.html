@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="da">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Røst — Danish Speech-to-Text</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: system-ui, -apple-system, sans-serif;
+    background: #0f172a;
+    color: #e2e8f0;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+  }
+  .container {
+    width: 100%;
+    max-width: 520px;
+    padding: 2rem;
+  }
+  h1 {
+    font-size: 2rem;
+    margin-bottom: .25rem;
+  }
+  h1 span { color: #60a5fa; }
+  .subtitle {
+    color: #94a3b8;
+    margin-bottom: 2rem;
+    font-size: .95rem;
+  }
+  .model-selector {
+    display: flex;
+    align-items: center;
+    gap: .75rem;
+    margin-bottom: 1.5rem;
+  }
+  .model-selector label {
+    font-size: .85rem;
+    color: #94a3b8;
+    white-space: nowrap;
+  }
+  .model-selector select {
+    flex: 1;
+    padding: .5rem .75rem;
+    background: #1e293b;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+    border-radius: .5rem;
+    font-size: .9rem;
+    cursor: pointer;
+  }
+  .model-selector select:disabled {
+    opacity: .5;
+    cursor: not-allowed;
+  }
+  .controls {
+    display: flex;
+    gap: 1rem;
+    margin-bottom: 1.5rem;
+  }
+  button {
+    flex: 1;
+    padding: .75rem 1rem;
+    border: none;
+    border-radius: .5rem;
+    font-size: 1rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity .15s;
+  }
+  button:disabled {
+    opacity: .4;
+    cursor: not-allowed;
+  }
+  #recordBtn {
+    background: #dc2626;
+    color: #fff;
+  }
+  #stopBtn {
+    background: #475569;
+    color: #fff;
+  }
+  .status {
+    text-align: center;
+    margin-bottom: 1.5rem;
+    font-size: .9rem;
+    min-height: 1.4em;
+  }
+  .status.recording { color: #f87171; }
+  .status.processing { color: #facc15; }
+  .status.idle { color: #94a3b8; }
+  .status.error { color: #fb923c; }
+  .transcript-box {
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: .5rem;
+    padding: 1.25rem;
+    min-height: 120px;
+    white-space: pre-wrap;
+    line-height: 1.6;
+    font-size: 1.05rem;
+  }
+  .transcript-box:empty::before {
+    content: "Transcription vil blive vist her...";
+    color: #475569;
+  }
+  .model-tag {
+    display: inline-block;
+    font-size: .75rem;
+    color: #94a3b8;
+    background: #0f172a;
+    padding: .15rem .5rem;
+    border-radius: .25rem;
+    margin-bottom: .5rem;
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1><span>Røst</span></h1>
+  <p class="subtitle">Danish speech-to-text — CoRal models</p>
+
+  <div class="model-selector">
+    <label for="modelSelect">Model:</label>
+    <select id="modelSelect"></select>
+  </div>
+
+  <div class="controls">
+    <button id="recordBtn" disabled>Record</button>
+    <button id="stopBtn" disabled>Stop</button>
+  </div>
+
+  <p id="status" class="status idle">Loading...</p>
+
+  <div id="transcript" class="transcript-box"></div>
+</div>
+
+<script>
+  const recordBtn = document.getElementById('recordBtn');
+  const stopBtn = document.getElementById('stopBtn');
+  const statusEl = document.getElementById('status');
+  const transcript = document.getElementById('transcript');
+  const modelSelect = document.getElementById('modelSelect');
+
+  let mediaRecorder = null;
+  let chunks = [];
+  let busy = false;
+
+  function setStatus(text, cls) {
+    statusEl.textContent = text;
+    statusEl.className = 'status ' + cls;
+  }
+
+  function setBusy(b) {
+    busy = b;
+    modelSelect.disabled = b;
+    recordBtn.disabled = b;
+  }
+
+  // --- Model selector ---
+  async function fetchModels() {
+    const res = await fetch('/models');
+    const data = await res.json();
+    modelSelect.innerHTML = '';
+    for (const m of data.models) {
+      const opt = document.createElement('option');
+      opt.value = m;
+      opt.textContent = m;
+      if (m === data.current) opt.selected = true;
+      modelSelect.appendChild(opt);
+    }
+    setStatus('Ready — ' + data.current, 'idle');
+    recordBtn.disabled = false;
+  }
+
+  modelSelect.addEventListener('change', async () => {
+    const name = modelSelect.value;
+    setBusy(true);
+    setStatus('Loading model ' + name + '...', 'processing');
+    try {
+      const form = new FormData();
+      form.append('name', name);
+      const res = await fetch('/load-model', { method: 'POST', body: form });
+      if (!res.ok) throw new Error((await res.json()).error || res.statusText);
+      const data = await res.json();
+      setStatus('Ready — ' + data.current, 'idle');
+    } catch (err) {
+      setStatus('Error loading model: ' + err.message, 'error');
+    }
+    setBusy(false);
+  });
+
+  fetchModels();
+
+  // --- Recording ---
+  recordBtn.addEventListener('click', async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      chunks = [];
+      mediaRecorder = new MediaRecorder(stream);
+      mediaRecorder.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+      mediaRecorder.onstop = () => {
+        stream.getTracks().forEach(t => t.stop());
+        sendAudio(new Blob(chunks, { type: mediaRecorder.mimeType }));
+      };
+      mediaRecorder.start();
+      setStatus('Recording...', 'recording');
+      recordBtn.disabled = true;
+      stopBtn.disabled = false;
+      modelSelect.disabled = true;
+    } catch (err) {
+      setStatus('Microphone access denied', 'error');
+    }
+  });
+
+  stopBtn.addEventListener('click', () => {
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      mediaRecorder.stop();
+      stopBtn.disabled = true;
+    }
+  });
+
+  async function sendAudio(blob) {
+    setStatus('Transcribing...', 'processing');
+    const form = new FormData();
+    form.append('file', blob, 'recording.webm');
+    try {
+      const res = await fetch('/transcribe', { method: 'POST', body: form });
+      if (!res.ok) throw new Error(res.statusText);
+      const data = await res.json();
+      transcript.innerHTML = '<span class="model-tag">' + data.model + '</span>\n' + data.text;
+      setStatus('Done — ' + data.model, 'idle');
+    } catch (err) {
+      setStatus('Error: ' + err.message, 'error');
+    }
+    recordBtn.disabled = false;
+    modelSelect.disabled = false;
+  }
+</script>
+</body>
+</html>
